@@ -1,7 +1,7 @@
 import "server-only";
 import { createHash, randomBytes } from "node:crypto";
 import { hash, verify } from "@node-rs/argon2";
-import { and, count, eq, gte, or } from "drizzle-orm";
+import { and, eq, gte, lt, or, sql } from "drizzle-orm";
 import { cache } from "react";
 import { cookies, headers } from "next/headers";
 import { connection } from "next/server";
@@ -68,24 +68,47 @@ export async function destroySession() {
   if (token) await db.delete(sessions).where(eq(sessions.id, tokenHash(token)));
   store.set("allar_session", "", { ...(await cookieOptions()), maxAge: 0 });
 }
+/** Is this username or address locked out by the failed password attempts of the last 15 minutes? */
+export async function passwordGuessLocked(username: string, ip: string) {
+  const since = new Date(Date.now() - 15 * 60 * 1000);
+  // Counted by the database, so usernames compare the way the sign-in lookup compares them
+  // (without case): "Admin" and "ADMIN" are the same account and share one count.
+  const [row] = await db.select({
+    sameBoth: sql<string>`COALESCE(SUM(${loginAttempts.username} = ${username} AND ${loginAttempts.ip} = ${ip}), 0)`,
+    sameIp: sql<string>`COALESCE(SUM(${loginAttempts.ip} = ${ip}), 0)`,
+    sameUser: sql<string>`COALESCE(SUM(${loginAttempts.username} = ${username}), 0)`,
+  }).from(loginAttempts).where(and(eq(loginAttempts.success, false), gte(loginAttempts.createdAt, since), or(eq(loginAttempts.username, username), eq(loginAttempts.ip, ip))));
+  return isLockedOut({ sameBoth: Number(row?.sameBoth ?? 0), sameIp: Number(row?.sameIp ?? 0), sameUser: Number(row?.sameUser ?? 0) });
+}
+/** Record one password check (sign-in, or the current password on the change-password form). */
+export async function recordPasswordAttempt(username: string, ip: string, success: boolean) {
+  await db.insert(loginAttempts).values({ username: username.slice(0, 64), ip: ip.slice(0, 45), success });
+}
+/** Housekeeping after a sign-in: drop expired sessions and attempts too old to matter. Best effort. */
+async function pruneAuthRows() {
+  try {
+    await db.delete(sessions).where(lt(sessions.expiresAt, new Date()));
+    await db.delete(loginAttempts).where(lt(loginAttempts.createdAt, new Date(Date.now() - 30 * 86_400_000)));
+  } catch { console.error("Auth housekeeping failed"); }
+}
 export async function login(username: string, password: string, ip: string, userAgent: string): Promise<{ ok: true } | { ok: false; reason: "invalid" | "locked" }> {
   username = username.slice(0, 64); ip = ip.slice(0, 45); void userAgent;
-  const since = new Date(Date.now() - 15 * 60 * 1000);
-  const attempts = await db.select({ username: loginAttempts.username, ip: loginAttempts.ip, total: count() }).from(loginAttempts).where(and(eq(loginAttempts.success, false), gte(loginAttempts.createdAt, since), or(eq(loginAttempts.username, username), eq(loginAttempts.ip, ip)))).groupBy(loginAttempts.username, loginAttempts.ip);
-  const locked = isLockedOut(attempts, username, ip);
+  // Locked out: answer before the (deliberately slow) password hash, so a flood of sign-in
+  // requests cannot keep the server's CPU and memory busy. The attempt is still recorded.
+  if (await passwordGuessLocked(username, ip)) { await recordPasswordAttempt(username, ip, false); return { ok: false, reason: "locked" }; }
   const [admin] = await db.select().from(admins).where(eq(admins.username, username)).limit(1);
-  const valid = await verifyPassword(admin?.passwordHash ?? await dummyHash, password);
-  const success = !locked && !!admin?.isActive && valid;
-  await db.insert(loginAttempts).values({ username, ip, success });
-  if (locked) return { ok: false, reason: "locked" };
+  const valid = await verifyPassword(admin?.passwordHash ?? await dummyHash, password.slice(0, 1024));
+  const success = !!admin?.isActive && valid;
+  await recordPasswordAttempt(username, ip, success);
   if (!success || !admin) return { ok: false, reason: "invalid" };
   await db.update(admins).set({ lastLoginAt: new Date() }).where(eq(admins.id, admin.id));
   await createSession(admin.id); await audit(admin.id, "login", "admin", admin.id);
+  await pruneAuthRows();
   return { ok: true };
 }
 
 /**
- * Lockout over the failed attempts of the last 15 minutes.
+ * Lockout over the failed attempts of the last 15 minutes (counted by passwordGuessLocked).
  * - 5 from the same address for the same username: that person is guessing.
  * - 20 from one address across usernames: that address is trying many accounts.
  * - 50 for one username from any addresses: a spread-out attack on one account.
@@ -93,7 +116,6 @@ export async function login(username: string, password: string, ip: string, user
  * lock the real admin out from another network with five wrong passwords.
  * (Without TRUST_PROXY every request has the same address and the first rule is per username.)
  */
-export function isLockedOut(attempts: { username: string; ip: string; total: number }[], username: string, ip: string) {
-  const sum = (keep: (a: { username: string; ip: string }) => boolean) => attempts.reduce((n, a) => n + (keep(a) ? a.total : 0), 0);
-  return sum((a) => a.username === username && a.ip === ip) >= 5 || sum((a) => a.ip === ip) >= 20 || sum((a) => a.username === username) >= 50;
+export function isLockedOut(failed: { sameBoth: number; sameIp: number; sameUser: number }) {
+  return failed.sameBoth >= 5 || failed.sameIp >= 20 || failed.sameUser >= 50;
 }
